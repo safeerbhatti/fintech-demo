@@ -55,6 +55,10 @@ export const providerEventSchema = z.object({
 });
 export type ProviderEvent = z.infer<typeof providerEventSchema>;
 
+const KNOWN_TYPES: readonly string[] = providerEventSchema.shape.type.options;
+const SUPPORTED_CURRENCIES: readonly string[] = currencySchema.options;
+const envelopeSchema = z.object({ id: z.string().min(1).max(255), type: z.string().min(1).max(100) }).passthrough();
+
 export const webhookRouter = Router();
 
 // verify -> store (dedupe on event id) -> 200 -> process async.
@@ -72,6 +76,24 @@ webhookRouter.post('/webhooks/provider', express.raw({ type: () => true, limit: 
   } catch {
     throw new AppError(400, 'INVALID_JSON', 'Webhook body is not valid JSON.');
   }
+  const envelope = parseBody(envelopeSchema, json);
+  const body = json as Record<string, unknown>;
+
+  // Signed by the provider, but not something we handle: a new event type (providers add them,
+  // e.g. disputes) or a currency we don't hold wallets in. Answering 400 would make the provider
+  // retry it forever, so acknowledge it, keep it for ops, and don't touch any money.
+  const unsupportedCurrency = typeof body.currency === 'string' && !SUPPORTED_CURRENCIES.includes(body.currency);
+  if (!KNOWN_TYPES.includes(envelope.type) || unsupportedCurrency) {
+    const stored = await ingestPool.query(
+      `INSERT INTO provider_events (event_id, provider_reference, type, amount_minor, currency, occurred_at, payload, processed_at, outcome)
+       VALUES ($1, $2, $3, 0, 'XXX', now(), $4, now(), 'ignored_unsupported')
+       ON CONFLICT (event_id) DO NOTHING`,
+      [envelope.id, typeof body.reference === 'string' ? body.reference.slice(0, 255) : '', envelope.type, json],
+    );
+    res.status(200).json({ received: true, duplicate: stored.rowCount === 0, ignored: true });
+    return;
+  }
+
   const event = parseBody(providerEventSchema, json);
 
   const insert = await ingestPool.query(

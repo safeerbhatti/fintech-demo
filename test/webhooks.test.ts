@@ -253,6 +253,26 @@ describe('webhook edge cases', () => {
     const { rows } = await pool.query(`SELECT outcome FROM provider_events`);
     expect(rows[0]!.outcome).toBe('unknown_reference');
   });
+
+  it('a signed event of a type we do not handle is acknowledged, kept for ops, and moves no money', async () => {
+    const u = await createUser();
+    const ref = await createTopup(u, 5_000);
+    const raw = JSON.stringify({ id: 'evt_dispute_1', type: 'payment.disputed', reference: ref, amountMinor: 5_000, currency: 'EUR', occurredAt: new Date().toISOString() });
+    const res = await api().post('/webhooks/provider').set('Content-Type', 'application/json').set(SIGNATURE_HEADER, sign(raw)).send(raw).expect(200);
+    expect(res.body).toMatchObject({ received: true, ignored: true });
+    await processor.idle();
+    const { rows } = await pool.query(`SELECT type, outcome, processed_at FROM provider_events WHERE event_id = 'evt_dispute_1'`);
+    expect(rows[0]).toMatchObject({ type: 'payment.disputed', outcome: 'ignored_unsupported' });
+    expect(rows[0]!.processed_at).not.toBeNull();
+    expect(await balance(u)).toBe(0);
+  });
+
+  it('a signed event in a currency we do not hold is acknowledged and ignored', async () => {
+    const raw = JSON.stringify({ id: 'evt_gbp_1', type: 'payment.succeeded', reference: 'prov_x', amountMinor: 100, currency: 'GBP', occurredAt: new Date().toISOString() });
+    await api().post('/webhooks/provider').set('Content-Type', 'application/json').set(SIGNATURE_HEADER, sign(raw)).send(raw).expect(200);
+    const { rows } = await pool.query(`SELECT outcome FROM provider_events WHERE event_id = 'evt_gbp_1'`);
+    expect(rows[0]!.outcome).toBe('ignored_unsupported');
+  });
 });
 
 describe('webhook recovery', () => {

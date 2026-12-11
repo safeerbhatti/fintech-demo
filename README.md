@@ -2,6 +2,12 @@
 
 Wallet and payments service demo: double-entry ledger, idempotent transfers, provider top-ups via signed webhooks, daily reconciliation.
 
+Most of it is about what happens when a payment goes wrong:
+- **Customer retries or double-clicks:** the same `Idempotency-Key` returns the first result and moves money once, even while the first request is still running.
+- **The provider's confirmation is late, duplicated or out of order** (a refund before the success): the wallet is still credited exactly once, and the end state is the same in any order.
+- **Card charged but we never heard back:** the daily reconciliation lists payments the provider has that we don't, so nothing is silently lost.
+- **Refund after the money was spent:** handled and explained below.
+
 Node 22, TypeScript, Express 5, Postgres 16 (raw SQL with `pg`), zod, Vitest + supertest.
 
 ## Running
@@ -20,18 +26,21 @@ Quick manual run:
 
 ```bash
 B=http://localhost:3000
-curl -s -X POST $B/users -H 'content-type: application/json' -d '{"currency":"EUR"}'
-curl -s -X POST $B/topups -H 'content-type: application/json' -d '{"userId":"<A>","amountMinor":500000,"currency":"EUR"}'
+curl -s -X POST $B/users -H 'content-type: application/json' -d '{"currency":"EUR"}'   # user A
+curl -s -X POST $B/users -H 'content-type: application/json' -d '{"currency":"EUR"}'   # user B
+curl -s -X POST $B/topups -H 'content-type: application/json' -d '{"userId":"<A>","amountMinor":50000,"currency":"EUR"}'
 
 # pretend to be the provider
-BODY='{"id":"evt_1","type":"payment.succeeded","reference":"<providerReference>","amountMinor":500000,"currency":"EUR","occurredAt":"2026-12-09T09:00:00Z"}'
+BODY='{"id":"evt_1","type":"payment.succeeded","reference":"<providerReference>","amountMinor":50000,"currency":"EUR","occurredAt":"2026-12-09T09:00:00Z"}'
 SIG="sha256=$(printf '%s' "$BODY" | openssl dgst -sha256 -hmac whsec_test_demo -hex | awk '{print $NF}')"
 curl -s -X POST $B/webhooks/provider -H 'content-type: application/json' -H "X-Provider-Signature: $SIG" -d "$BODY"
 
 curl -s -X POST $B/transfers -H 'content-type: application/json' -H 'Idempotency-Key: t-1' \
-  -d '{"fromUserId":"<A>","toUserId":"<B>","amountMinor":120000,"currency":"EUR"}'
+  -d '{"fromUserId":"<A>","toUserId":"<B>","amountMinor":12000,"currency":"EUR"}'
 curl -s $B/users/<A>/balance
 
+# the sample report uses placeholder references, so it lists them as missing on our side
+# (and exits 1) until you swap in real providerReference values from the top-ups above
 npm run reconcile -- --file fixtures/provider-report-2026-12-09.json
 ```
 
@@ -108,7 +117,7 @@ The route verifies, stores, answers 200, and only then processes:
 
 The insert uses its own small connection pool, so even if transfers on a hot wallet are holding every connection in the main pool, the provider still gets its 200 straight away. Any `Content-Type` is accepted (the body is read raw either way), and the body limit is 1mb so a big but valid event isn't bounced with an error the provider would keep retrying.
 
-That way the provider never waits on a wallet lock and never gets a 5xx because of our logic. Signed but malformed events get a 400 (retrying won't fix them). Unknown references get a 200 and are kept for ops/recon.
+That way the provider never waits on a wallet lock and never gets a 5xx because of our logic. Signed but malformed events get a 400 (retrying won't fix them). A signed event of a type we don't handle (say `payment.disputed`) or in a currency we don't hold gets a 200 and is stored as `ignored_unsupported`, so a provider adding new event types can't cause a retry storm. Unknown references get a 200 and are kept for ops/recon.
 
 Processing takes a lock on the top-up row and applies all its unprocessed events in one transaction. Outcome events (succeeded/failed) go first, then refunds, regardless of arrival order. A refund for a top-up that's still pending stays unprocessed until `succeeded` comes in, then the credit and refund post together. Both orders end with the same state and the same ledger rows (credit, then refund), which also matches what the provider's report will show.
 
@@ -146,7 +155,7 @@ The report file is validated before anything runs: statuses must be one of `succ
 
 - idempotency: same key+body returns an identical response and moves money once; reordered JSON still matches; different body → 409; rejections are replayed; a duplicate sent while the first request is held mid-transaction waits and gets the first response (the test holds the wallet lock to freeze it); 8 parallel calls with one key
 - concurrency: 10 × 300 from 1000, 2 × 700 from 1000, 20 transfers in opposite directions (deadlock check), and a refund that has to wait for a transfer holding the wallet lock
-- webhooks: refunded before succeeded, both orders end the same, duplicate deliveries, a second "succeeded" with a new event id, late `failed`, refund after spend, over-refund, amount mismatch, unknown reference
+- webhooks: refunded before succeeded, both orders end the same, duplicate deliveries, a second "succeeded" with a new event id, late `failed`, refund after spend, over-refund, amount mismatch, unknown reference, unsupported event types and currencies
 - recovery: a stuck event is processed on redelivery, and by the sweep
 - signature: tampered body, wrong secret, missing header, malformed header → all 401, nothing stored
 - webhook transport: no `Content-Type`, a 65kb event, and the ack staying fast while 20 transfers hold the main pool
