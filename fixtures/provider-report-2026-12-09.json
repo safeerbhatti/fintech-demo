@@ -1,0 +1,9 @@
+{
+  "date": "2026-12-09",
+  "payments": [
+    { "reference": "prov_replace_with_a_real_reference_1", "amountMinor": 500000, "currency": "EUR", "status": "succeeded" },
+    { "reference": "prov_replace_with_a_real_reference_2", "amountMinor": 250000, "currency": "EUR", "status": "succeeded" },
+    { "reference": "prov_only_at_provider", "amountMinor": 120000, "currency": "EUR", "status": "succeeded" },
+    { "reference": "prov_usd_example", "amountMinor": 2500, "currency": "USD", "status": "succeeded" }
+  ]
+}
